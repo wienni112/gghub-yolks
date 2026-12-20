@@ -1,0 +1,69 @@
+name: Build Wine Vulkan
+
+on:
+  pull_request:
+    paths:
+      - 'wine/vulkan/**'
+      - '.github/workflows/build-wine.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'wine/vulkan/**'
+      - '.github/workflows/build-wine.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wine-vulkan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/wienni112/gghub-yolks
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Build Linux amd64 image
+        run: |
+          docker build --pull --platform linux/amd64 \
+            -f wine/vulkan/Dockerfile \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE:wine_vulkan" .
+
+      - name: Smoke test as an unprivileged user
+        run: |
+          docker run --rm --user 988:988 --env HOME=/tmp \
+            --entrypoint /bin/bash "$IMAGE:wine_vulkan" -ec '
+              wine --version
+              python3 --version
+              bash -n /usr/local/bin/gghub-install-d3d12
+              test -r /opt/gghub/graphics/vkd3d-proton-3.2/x64/d3d12.dll
+              test -r /opt/gghub/graphics/vkd3d-proton-3.2/x64/d3d12core.dll
+              test -r /opt/gghub/graphics/dxvk-3.2/x64/dxgi.dll
+              export XDG_RUNTIME_DIR="$(mktemp -d)"
+              xvfb-run -a vulkaninfo --summary
+            '
+
+      - name: Publish tested image to GHCR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          version="wine_vulkan-${GITHUB_SHA:0:12}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker tag "$IMAGE:wine_vulkan" "$IMAGE:$version"
+          docker push "$IMAGE:$version"
+          docker push "$IMAGE:wine_vulkan"
+          printf 'Image: `%s:%s`\n' "$IMAGE" "$version" >> "$GITHUB_STEP_SUMMARY"
+          docker logout ghcr.io
