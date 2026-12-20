@@ -1,0 +1,133 @@
+{
+    "_comment": "GGhuB Dirt Town egg 0.2; tested Wine Vulkan image; unofficial dtserver.",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-20T10:43:00+01:00",
+    "name": "Dirt Town (dtserver / Wine)",
+    "author": "support@gghub.local",
+    "description": "Experimental unofficial headless Dirt Town server using GGhuB Wine Vulkan. Requires licensed game copy, built dtserver shim and patched GNS DLLs. Read DIRT-TOWN-SETUP.txt after installation. No Steam credentials required by egg.",
+    "features": null,
+    "docker_images": {
+        "GGhuB Wine Vulkan (tested build)": "ghcr.io/wienni112/gghub-yolks:wine_vulkan-ba1333753bfe-50608959091-1",
+        "GGhuB Wine Vulkan (rolling)": "ghcr.io/wienni112/gghub-yolks:wine_vulkan"
+    },
+    "file_denylist": [],
+    "startup": "python3 -u /home/container/.gghub/start.py",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\":\"DIRT TOWN SERVER READY\"}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\nset -euo pipefail\ncd /mnt/server\nmkdir -p game dist .gghub\napt-get update\napt-get install -y --no-install-recommends ca-certificates curl\ncurl -fL --retry 3 -o .gghub/dtserver.toml.example https://raw.githubusercontent.com/EvanTrow/dirt-town-server/de1c8196cc3897c6d424152d710d471dd692b4be/deploy/dtserver.toml.example\ncat > .gghub/start.py <<'PYTHON_GGHUB'\n#!/usr/bin/env python3\n\"\"\"GGhuB Dirt Town supervisor (Wine runtime).\"\"\"\nfrom pathlib import Path\nimport ctypes\nimport glob\nimport ipaddress\nimport json\nimport os\nimport queue\nimport re\nimport shutil\nimport signal\nimport socket\nimport subprocess\nimport sys\nimport threading\nimport time\nimport tempfile\nimport tomllib\n\nROOT = Path(\"/home/container\")\nGAME = ROOT / \"game\"\nDIST = ROOT / \"dist\"\nTOOLS = ROOT / \".gghub\"\nPREFIX = ROOT / \".wine\"\nCONTROL = 27017\n\ndef log(msg):\n    print(\"[GGhuB] \" + str(msg), flush=True)\n\ndef integer(name, default, low, high):\n    value = int(os.environ.get(name, default))\n    if not low <= value <= high:\n        raise ValueError(f\"{name} must be {low}..{high}\")\n    return value\n\ndef settings():\n    ip = ipaddress.IPv4Address(os.environ.get(\"DT_PUBLIC_IP\", \"0.0.0.0\"))\n    if ip.is_unspecified or ip.is_multicast:\n        raise ValueError(\"Set DT_PUBLIC_IP to the reachable public IPv4 (LAN IP for LAN only).\")\n    port = integer(\"SERVER_PORT\", \"27015\", 1, 65535)\n    info = integer(\"DT_INFO_PORT\", \"27016\", 1, 65535)\n    if port == info or CONTROL in (port, info):\n        raise ValueError(\"Use distinct game/info ports; 27017 is reserved for local control.\")\n    return {\n        \"server\": {\"name\": os.environ.get(\"DT_SERVER_NAME\", \"GGhuB Dirt Town\"),\n                   \"public_ip\": str(ip), \"bind_ip\": \"0.0.0.0\",\n                   \"game_port\": port, \"info_port\": info, \"control_port\": CONTROL,\n                   \"control_password\": \"\", \"stdin_console\": False,\n                   \"player_cap\": integer(\"DT_PLAYER_CAP\", \"5\", 2, 5),\n                   \"data_dir\": \"serverdata\", \"hide_server\": True},\n        \"steam\": {\"app_id\": 5275590, \"build_id\": integer(\"DT_BUILD_ID\", \"0\", 1, 2147483647)},\n        \"host\": {\"site\": os.environ.get(\"DT_SITE\", \"flower_hill\"), \"save\": \"latest\"},\n        \"render\": {\"offscreen\": True, \"draw\": False, \"max_fps\": 30, \"low_settings\": True},\n        \"map\": {\"enabled\": False},\n    }\n\ndef toml_value(value):\n    if isinstance(value, bool):\n        return \"true\" if value else \"false\"\n    return json.dumps(value, ensure_ascii=False)\n\ndef update_config(text, managed):\n    # Update known top-level sections while retaining unrelated settings/comments.\n    for section, values in managed.items():\n        pattern = re.compile(r\"(?m)^\\[\" + re.escape(section) + r\"\\][ \\t]*(?:#.*)?$\")\n        match = pattern.search(text)\n        if not match:\n            text += \"\\n[\" + section + \"]\\n\"\n            match = pattern.search(text)\n        next_section = re.search(r\"(?m)^\\[\", text[match.end():])\n        end = match.end() + next_section.start() if next_section else len(text)\n        block = text[match.end():end]\n        for key, value in values.items():\n            line = f\"{key} = {toml_value(value)}\"\n            key_re = re.compile(r\"(?m)^\" + re.escape(key) + r\"\\s*=.*$\")\n            if key_re.search(block):\n                block = key_re.sub(lambda _: line, block, count=1)\n            else:\n                block = block.rstrip() + \"\\n\" + line + \"\\n\\n\"\n        text = text[:match.end()] + block + text[end:]\n    parsed = tomllib.loads(text)\n    for section, vals in managed.items():\n        for key, value in vals.items():\n            if parsed[section][key] != value:\n                raise ValueError(f\"Unable to set {section}.{key}\")\n    return text\n\ndef prepare():\n    managed = settings()\n    for path in (GAME / \"dirttown.exe\", GAME / \"data.pack\", GAME / \"shaders\",\n                 DIST / \"steam_api64.dll\", DIST / \"GameNetworkingSockets.dll\"):\n        if not path.exists():\n            raise ValueError(f\"Missing {path.relative_to(ROOT)}; see DIRT-TOWN-SETUP.txt.\")\n    if b\"DtServerShimVersion\" not in (DIST / \"steam_api64.dll\").read_bytes():\n        raise ValueError(\"dist/steam_api64.dll is not the dtserver shim.\")\n    for dll in DIST.glob(\"*.dll\"):\n        shutil.copy2(dll, GAME / dll.name)\n    config = GAME / \"dtserver.toml\"\n    original = config.read_text(encoding=\"utf-8\") if config.exists() else (TOOLS / \"dtserver.toml.example\").read_text(encoding=\"utf-8\")\n    updated = update_config(original, managed)\n    if original != updated and config.exists():\n        shutil.copy2(config, config.with_suffix(\".toml.prev\"))\n    tmp = config.with_suffix(\".toml.tmp\")\n    tmp.write_text(updated, encoding=\"utf-8\")\n    tmp.replace(config)\n    try:\n        ctypes.CDLL(\"libvulkan.so.1\")\n    except OSError as exc:\n        raise ValueError(\"Vulkan loader missing. Select the GGhuB Wine Vulkan image in Startup.\") from exc\n    if not (glob.glob(\"/usr/share/vulkan/icd.d/*lvp*.json\") or\n            glob.glob(\"/etc/vulkan/icd.d/*lvp*.json\") or glob.glob(\"/dev/dri/renderD*\") or\n            glob.glob(\"/dev/nvidia*\")):\n        raise ValueError(\"No Mesa CPU Vulkan ICD or GPU device found. Verify the GGhuB Wine Vulkan image and node.\")\n    if not shutil.which(\"vulkaninfo\") or not shutil.which(\"gghub-install-d3d12\"):\n        raise ValueError(\"Select the GGhuB Wine Vulkan image in Startup.\")\n    with tempfile.TemporaryDirectory(prefix=\"gghub-vulkan-\") as runtime_dir:\n        vulkan_env = dict(os.environ, XDG_RUNTIME_DIR=runtime_dir)\n        subprocess.run([\"xvfb-run\", \"-a\", \"vulkaninfo\", \"--summary\"], check=True, timeout=30, env=vulkan_env)\n    os.environ.update(WINEPREFIX=str(PREFIX), WINEARCH=\"win64\", WINEDEBUG=\"-all\",\n                      MESA_VK_WSI_DEBUG=\"sw\", VKD3D_DISABLE_EXTENSIONS=\"VK_KHR_present_wait\",\n                      LP_NUM_THREADS=str(integer(\"DT_THREADS\", \"8\", 1, 64)))\n    marker = PREFIX / \".gghub-vcrun2022-ready\"\n    if not marker.exists() or not (PREFIX / \"drive_c/windows/system32\").is_dir():\n        log(\"Preparing Wine prefix and VC++ runtime (first start may take several minutes).\")\n        subprocess.run([\"xvfb-run\", \"-a\", \"bash\", \"-c\",\n                        'set -e; WINEDLLOVERRIDES=\"mscoree,mshtml=\" wineboot --init; wineserver -w; winetricks -q --unattended vcrun2022; wineserver -w'],\n                       check=True)\n        marker.touch()\n    subprocess.run([\"gghub-install-d3d12\"], check=True)\n    os.environ[\"WINEDLLOVERRIDES\"] = \"steam_api64=n;d3d12=n;d3d12core=n;dxgi=n\"\n\ndef console(command, timeout=4):\n    # The dtserver admin protocol is newline-delimited; replies end with a dot line.\n    with socket.create_connection((\"127.0.0.1\", CONTROL), timeout=timeout) as s:\n        s.settimeout(timeout)\n        s.sendall((command + \"\\n\").encode())\n        lines = []\n        with s.makefile(\"rb\") as f:\n            while True:\n                line = f.readline(65536)\n                if not line:\n                    break\n                word = line.decode(errors=\"replace\").rstrip(\"\\r\\n\")\n                if word == \".\":\n                    break\n                lines.append(word)\n                if len(lines) >= 512:\n                    break\n        return \"\\n\".join(lines)\n\ndef run():\n    prepare()\n    commands = queue.Queue()\n    requested = threading.Event()\n    def read_commands():\n        for line in sys.stdin:\n            commands.put(line.strip())\n    threading.Thread(target=read_commands, daemon=True).start()\n    signal.signal(signal.SIGTERM, lambda *_: requested.set())\n    signal.signal(signal.SIGINT, lambda *_: requested.set())\n    proc = subprocess.Popen([\"xvfb-run\", \"-a\", \"-s\", \"-screen 0 1024x768x24 -noreset\",\n                             \"wine\", str(GAME / \"dirttown.exe\")],\n                            cwd=GAME, stdin=subprocess.DEVNULL, start_new_session=True)\n    ready = False\n    next_poll = 0.0\n    stop_deadline = None\n    while proc.poll() is None:\n        now = time.monotonic()\n        if requested.is_set() and stop_deadline is None:\n            log(\"Stopping through dtserver console; waiting for save.\")\n            try:\n                log(console(\"stop 5 GGhuB shutdown\", timeout=10))\n            except OSError as exc:\n                log(f\"Graceful stop not confirmed: {exc}\")\n                log(\"Server may still be starting. Retrying for up to 60 seconds.\")\n            stop_deadline = now + 60\n        if stop_deadline is not None and now >= stop_deadline:\n            log(\"Graceful shutdown timed out; terminating process group (save not guaranteed).\")\n            try:\n                os.killpg(proc.pid, signal.SIGTERM)\n                proc.wait(timeout=10)\n            except subprocess.TimeoutExpired:\n                os.killpg(proc.pid, signal.SIGKILL)\n            except ProcessLookupError:\n                pass\n            break\n        if now >= next_poll:\n            next_poll = now + 3\n            if not ready:\n                try:\n                    status = console(\"status\")\n                    if re.search(r\"(?mi)^hosting\\s+yes\\s*$\", status):\n                        ready = True\n                        log(\"DIRT TOWN SERVER READY\")\n                        if requested.is_set():\n                            log(console(\"stop 5 GGhuB shutdown\", timeout=10))\n                except OSError:\n                    pass\n        try:\n            cmd = commands.get(timeout=0.25)\n        except queue.Empty:\n            continue\n        if not cmd:\n            continue\n        if cmd.split()[0].lower() == \"stop\":\n            requested.set()\n        elif not requested.is_set():\n            try:\n                print(console(cmd), flush=True)\n            except OSError as exc:\n                log(f\"Console not ready: {exc}\")\n    code = proc.wait()\n    log(f\"Game process exited: {code}\")\n    return code if code >= 0 else 128 - code\n\nif __name__ == \"__main__\":\n    try:\n        sys.exit(run())\n    except (ValueError, OSError, subprocess.SubprocessError) as exc:\n        log(f\"ERROR: {exc}\")\n        sys.exit(1)\nPYTHON_GGHUB\ncat > DIRT-TOWN-SETUP.txt <<'README_GGHUB'\nGGhuB DIRT TOWN - EXPERIMENTAL EGG 0.1\nRequires a licensed Dirt Town game copy, dtserver shim, patched GNS DLLs, matching dtclient.\nNo credentials or commercial game files are bundled or automatically downloaded.\nUpstream: https://github.com/EvanTrow/dirt-town-server\nSource baseline: de1c8196cc3897c6d424152d710d471dd692b4be\nBuild the Windows x64 shim using upstream build.ps1 and patched GNS using docs/runbook.md.\nLatest published release at preparation time contains dtclient only (0.5.0), not the server DLLs.\n1. Upload the contents of your licensed Windows game directory to game/ via SFTP:\n   dirttown.exe, data.pack, shaders/ and other original game files.\n2. Upload the built server steam_api64.dll and all patched GNS x64 dependency DLLs into dist/.\n   Do not use the stock Steam DLL, or stock GNS: it refuses Steam clients.\n3. Set DT_PUBLIC_IP to the reachable IPv4, DT_BUILD_ID to the installed Steam build ID.\n   Find buildid in steamapps/appmanifest_5275590.acf.\n   Primary allocation = game UDP port; add DT_INFO_PORT as second allocation.\n   Do not expose TCP 27017; it is local console only.\n4. Start. First start downloads VC++ runtime via winetricks. Check Wine/Vulkan output.\n   Uses ghcr.io/wienni112/gghub-yolks Wine Vulkan (x86_64). DXVK/VKD3D are provided\n   by the image and installed into the existing prefix without downloading again.\n   For anonymous pull the GHCR package must be public, or the node needs registry credentials.\n5. On each player PC install matching dtclient's version.dll and join via F7.\n6. Console: status, players, say hello, kick, ban, stop. Do not expose a management web port.\n   Stop timeout: allow at least 90 seconds where possible, to let the world save.\n7. Update manually: back up game/serverdata, stop server, update licensed game files,\n   rebuild/replace matching shim and client files if needed, set new DT_BUILD_ID.\n   dist/ DLLs are restored over game/ each start. The egg disables auto-update.\n   Settings managed by the panel overwrite only designated TOML keys.\n   The server and all clients must have identical compatible game builds.\n   Site starts from latest save; no automatic deletion.\nResources: upstream reports ~4 CPU cores and 6 GB memory for Flower Hill; recommend 8 GB and 25 GB disk first.\nValley CPU-only is much slower; GPU is recommended on large maps.\nNo full server launch was tested in the authoring environment.\nREADME_GGHUB\necho \"Installation prepared. Read DIRT-TOWN-SETUP.txt and upload licensed game + built server DLLs.\"\n",
+            "container": "ghcr.io/ptero-eggs/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Public IPv4",
+            "description": "Reachable IPv4 (set actual IP before starting).",
+            "env_variable": "DT_PUBLIC_IP",
+            "default_value": "0.0.0.0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|ipv4",
+            "field_type": "text"
+        },
+        {
+            "name": "Steam Build ID",
+            "description": "Exact installed Steam build ID from appmanifest_5275590.acf. Must be nonzero before launch.",
+            "env_variable": "DT_BUILD_ID",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:0|max:2147483647",
+            "field_type": "text"
+        },
+        {
+            "name": "Server Name",
+            "description": "Displayed in the dtclient server browser.",
+            "env_variable": "DT_SERVER_NAME",
+            "default_value": "GGhuB Dirt Town",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:100",
+            "field_type": "text"
+        },
+        {
+            "name": "Site",
+            "description": "Built-in site: flower_hill or valley. Valley performs poorly without GPU.",
+            "env_variable": "DT_SITE",
+            "default_value": "flower_hill",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:flower_hill,valley",
+            "field_type": "text"
+        },
+        {
+            "name": "Query Port",
+            "description": "Additional Wings allocation, UDP. Must differ from primary game port and 27017.",
+            "env_variable": "DT_INFO_PORT",
+            "default_value": "27016",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:1|max:65535",
+            "field_type": "text"
+        },
+        {
+            "name": "Seats (includes host)",
+            "description": "5 seats = up to 4 players plus hidden host.",
+            "env_variable": "DT_PLAYER_CAP",
+            "default_value": "5",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:2|max:5",
+            "field_type": "text"
+        },
+        {
+            "name": "Mesa CPU Threads",
+            "description": "llvmpipe CPU thread count.",
+            "env_variable": "DT_THREADS",
+            "default_value": "8",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:1|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Wine Xvfb auto-start",
+            "description": "Disabled because the supervisor creates a dedicated Xvfb display.",
+            "env_variable": "XVFB",
+            "default_value": "0",
+            "user_viewable": false,
+            "user_editable": false,
+            "rules": "required|in:0",
+            "field_type": "text"
+        },
+        {
+            "name": "Steam Auto Update",
+            "description": "Disabled to keep game, shim and clients matched.",
+            "env_variable": "AUTO_UPDATE",
+            "default_value": "0",
+            "user_viewable": false,
+            "user_editable": false,
+            "rules": "required|in:0",
+            "field_type": "text"
+        },
+        {
+            "name": "Winetricks startup packages",
+            "description": "Supervisor handles vcrun2022.",
+            "env_variable": "WINETRICKS_RUN",
+            "default_value": "",
+            "user_viewable": false,
+            "user_editable": false,
+            "rules": "nullable|string",
+            "field_type": "text"
+        }
+    ]
+}
