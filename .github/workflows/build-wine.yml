@@ -30,13 +30,13 @@ jobs:
       IMAGE: ghcr.io/wienni112/gghub-yolks
     steps:
       - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3 (Node.js 24)
         with:
           persist-credentials: false
 
       - name: Build Linux amd64 image
         run: |
-          docker build --pull --platform linux/amd64 \
+          docker build --pull --platform linux/amd64 --provenance=false \
             -f wine/vulkan/Dockerfile \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE:wine_vulkan" .
