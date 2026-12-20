@@ -10,8 +10,8 @@
     "description": "Experimental unofficial headless Dirt Town server using GGhuB Wine Vulkan. Requires licensed game copy, built dtserver shim and patched GNS DLLs. Read DIRT-TOWN-SETUP.txt after installation. No Steam credentials required by egg.",
     "features": null,
     "docker_images": {
-        "GGhuB Wine Vulkan (tested build)": "ghcr.io/wienni112/gghub-yolks:wine_vulkan-ba1333753bfe-50608959091-1",
-        "GGhuB Wine Vulkan (rolling)": "ghcr.io/wienni112/gghub-yolks:wine_vulkan"
+        "GGhuB Wine Vulkan Tested Build": "ghcr.io/wienni112/gghub-yolks:wine_vulkan-ba1333753bfe-50608959091-1",
+        "GGhuB Wine Vulkan Rolling": "ghcr.io/wienni112/gghub-yolks:wine_vulkan"
     },
     "file_denylist": [],
     "startup": "python3 -u /home/container/.gghub/start.py",
